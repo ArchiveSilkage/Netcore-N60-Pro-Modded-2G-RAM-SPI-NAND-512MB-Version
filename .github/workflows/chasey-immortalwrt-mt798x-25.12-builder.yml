@@ -107,6 +107,14 @@ jobs:
       run: |
         cd openwrt
         make defconfig
+        # 断言：25.12 树有"feed 索引静默丢符号"的先例（tar / luci-app-store，见 run#5-#7 取证），
+        # 符号被吞时构建仍然全绿但固件缺功能。IPTV 组件必须在这里硬失败，而不是交付缺功能的镜像。
+        for s in CONFIG_PACKAGE_igmpproxy CONFIG_PACKAGE_udpxy \
+                 CONFIG_PACKAGE_luci-app-udpxy CONFIG_PACKAGE_luci-i18n-udpxy-zh-cn; do
+          grep -q "^$s=y" .config || { echo "ERROR: $s dropped by defconfig"; exit 1; }
+        done
+        # 断言：IPTV 防火墙规则靠 files/ overlay 首启注入，文件必须在（防止 diy 脚本静默没生成）
+        [ -f files/etc/uci-defaults/92-n60pro-iptv ] || { echo "ERROR: 92-n60pro-iptv missing"; exit 1; }
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;

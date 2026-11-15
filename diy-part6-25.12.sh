@@ -99,21 +99,49 @@ EOF
 # 移除 LuCI 捆绑的在线升级（attendedsysupgrade），恩山帖建议勿用
 sed -i '/attendedsysupgrade/d' feeds/luci/collections/luci/Makefile
 
-# 添加组播防火墙规则（IPTV，与其它管线一致）
-cat >> package/network/config/firewall/files/firewall.config <<EOF
-config rule
-        option name 'Allow-UDP-igmpproxy'
-        option src 'wan'
-        option dest 'lan'
-        option dest_ip '224.0.0.0/4'
-        option proto 'udp'
-        option target 'ACCEPT'
-        option family 'ipv4'
+# IPTV 组播防火墙规则——原实现失效，2026-11-15 实机取证后重写：
+# 旧写法 `cat >> package/network/config/firewall/files/firewall.config` 改的是 **fw3（firewall）包**
+# 的默认配置；25.12 实际用 firewall4，它的 /etc/config/firewall 来自 firewall4 源码仓的 root/
+# （firewall4/Makefile: $(CP) -a $(PKG_BUILD_DIR)/root/*），package/ 下没有可注入的 files/。
+# 后果：旧 append 写进了文件但**永不安装** → 构建零报错、设备上零规则（run#10 实测 nft 中
+# 224.0.0.0/4 计数为 0、/rom/etc/config/firewall 无这两条）。与 feed 丢符号同属"静默失败"。
+# 改为 uci-defaults 首启注入（与 99-n60pro-ipv6 同模式）：走 UCI 语义，与 fw3/fw4 无关，且幂等。
+cat > $UD/92-n60pro-iptv <<'EOF'
+#!/bin/sh
+# N60 Pro: IPTV multicast firewall rules (igmpproxy forward + udpxy/msd_lite input)
+# 仅在 IPTV 组件存在时注入 —— 否则留下的是永远匹配不到流量的死规则 + 多余暴露面。
+#   igmpproxy      -> Allow-UDP-igmpproxy：wan→lan 转发组播，给 LAN 里的机顶盒
+#   udpxy/msd_lite -> Allow-UDP-udpxy：放行发给路由器自身的组播，转 HTTP 给手机/PC
+[ -x /usr/sbin/igmpproxy ] || [ -x /usr/bin/udpxy ] || [ -x /usr/bin/msd_lite ] || exit 0
 
-config rule
-        option name 'Allow-UDP-udpxy'
-        option src 'wan'
-        option dest_ip '224.0.0.0/4'
-        option proto 'udp'
-        option target 'ACCEPT'
+# IPTV 若走独立 VLAN 接口（常见如 eth1.45 单独成 zone），把这里改成对应 zone 名；
+# 前提是该 zone 已存在（uci show firewall | grep zone）。
+IPTV_SRC='wan'
+
+have_rule() { uci -q show firewall | grep -q "\.name='$1'"; }
+
+# 新增一条 firewall rule。用 uci add 返回的段名而非 @rule[-1]：
+# 若 add 失败，@rule[-1] 会指向**原有最后一条规则**并被改坏。
+add_rule() {
+	_name="$1"; shift
+	have_rule "$_name" && return 0
+	_sec="$(uci -q add firewall rule)" || return 1
+	[ -n "$_sec" ] || return 1
+	uci -q set "firewall.$_sec.name=$_name"
+	for _kv in "$@"; do
+		uci -q set "firewall.$_sec.${_kv%%=*}=${_kv#*=}"
+	done
+}
+
+[ -x /usr/sbin/igmpproxy ] && \
+	add_rule 'Allow-UDP-igmpproxy' target='ACCEPT' src="$IPTV_SRC" dest='lan' \
+		dest_ip='224.0.0.0/4' proto='udp' family='ipv4'
+
+{ [ -x /usr/bin/udpxy ] || [ -x /usr/bin/msd_lite ]; } && \
+	add_rule 'Allow-UDP-udpxy' target='ACCEPT' src="$IPTV_SRC" \
+		dest_ip='224.0.0.0/4' proto='udp' family='ipv4'
+
+uci -q commit firewall
+exit 0
 EOF
+[ -f $UD/92-n60pro-iptv ] || { echo 'ERROR: 92-n60pro-iptv not created'; exit 1; }
