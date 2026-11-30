@@ -14,6 +14,7 @@ name: padavanonly-immortalwrt-mt798x-2410-builder
 
 on:
   repository_dispatch:
+    types: [n60pro-padavanonly-2410-source-update]
   workflow_dispatch:
 
 env:

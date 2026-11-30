@@ -13,6 +13,7 @@ name: chasey-immortalwrt-mt798x-25.12-builder
 
 on:
   repository_dispatch:
+    types: [n60pro-chasey-25.12-source-update]
   workflow_dispatch:
     inputs:
       ssh:
@@ -34,19 +35,21 @@ env:
   FIRMWARE_TAG: chasey-25.12-mt798x
   TZ: Asia/Shanghai
 
+concurrency:
+  group: chasey-25.12-builder
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
-      pull-requests: write
-      issues: write
-      actions: write
-      checks: write
 
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Initialization environment
       timeout-minutes: 35
@@ -75,18 +78,24 @@ jobs:
         df -hT / /mnt
 
     - name: Clone source code
+      id: source
       working-directory: /mnt/workdir
       run: |
-        df -hT $PWD
-        git clone -b $REPO_BRANCH --single-branch --filter=blob:none $REPO_URL openwrt
-        ln -sf /mnt/workdir/openwrt $GITHUB_WORKSPACE/openwrt
+        df -hT "$PWD"
+        git clone -b "$REPO_BRANCH" --single-branch --filter=blob:none "$REPO_URL" openwrt
+        ln -sf /mnt/workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+        wrapper_sha="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+        source_sha="$(git -C openwrt rev-parse HEAD)"
+        printf 'Wrapper commit: %s\nSource commit: %s\n' "$wrapper_sha" "$source_sha"
+        echo "wrapper_sha=$wrapper_sha" >> "$GITHUB_OUTPUT"
+        echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
 
     - name: Load custom feeds
       run: |
-        [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
-        chmod +x $DIY_P1_SH
+        [ -e "$FEEDS_CONF" ] || { echo "ERROR: feeds config missing: $FEEDS_CONF"; exit 1; }
+        mv "$FEEDS_CONF" openwrt/feeds.conf.default
         cd openwrt
-        $GITHUB_WORKSPACE/$DIY_P1_SH
+        bash -e "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
     - name: Update feeds
       run: cd openwrt && ./scripts/feeds update -a
@@ -97,32 +106,69 @@ jobs:
     - name: Load custom configuration
       run: |
         [ -e files ] && mv files openwrt/files
-        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
-        chmod +x $DIY_P2_SH
+        [ -e "$CONFIG_FILE" ] || { echo "ERROR: seed config missing: $CONFIG_FILE"; exit 1; }
+        mv "$CONFIG_FILE" openwrt/.config
+        chmod +x "$DIY_P2_SH"
         cd openwrt
-        $GITHUB_WORKSPACE/$DIY_P2_SH
+        "$GITHUB_WORKSPACE/$DIY_P2_SH"
 
     - name: Download package
       id: package
       run: |
         cd openwrt
         make defconfig
-        # 断言：25.12 树有"feed 索引静默丢符号"的先例（tar / luci-app-store，见 run#5-#7 取证），
-        # 符号被吞时构建仍然全绿但固件缺功能。IPTV 组件必须在这里硬失败，而不是交付缺功能的镜像。
-        for s in CONFIG_PACKAGE_igmpproxy CONFIG_PACKAGE_udpxy \
-                 CONFIG_PACKAGE_luci-app-udpxy CONFIG_PACKAGE_luci-i18n-udpxy-zh-cn; do
-          grep -q "^$s=y" .config || { echo "ERROR: $s dropped by defconfig"; exit 1; }
+        target_count="$(grep -c '^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_.*=y$' .config || true)"
+        [ "$target_count" -eq 1 ] || { echo "ERROR: expected one filogic device, got $target_count"; exit 1; }
+        for s in \
+          CONFIG_TARGET_mediatek \
+          CONFIG_TARGET_mediatek_filogic \
+          CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_netcore_n60-pro \
+          CONFIG_PACKAGE_kmod-mt_wifi \
+          CONFIG_PACKAGE_kmod-warp \
+          CONFIG_PACKAGE_kmod-conninfra \
+          CONFIG_PACKAGE_kmod-mediatek_hnat \
+          CONFIG_PACKAGE_kmod-usb3 \
+          CONFIG_PACKAGE_kmod-usb-storage \
+          CONFIG_PACKAGE_kmod-fs-exfat \
+          CONFIG_PACKAGE_kmod-fs-ntfs3 \
+          CONFIG_PACKAGE_automount \
+          CONFIG_PACKAGE_block-mount \
+          CONFIG_PACKAGE_luci-app-store \
+          CONFIG_PACKAGE_luci-lib-taskd \
+          CONFIG_PACKAGE_luci-lib-xterm \
+          CONFIG_PACKAGE_taskd \
+          CONFIG_PACKAGE_tar \
+          CONFIG_PACKAGE_luci-app-adguardhome \
+          CONFIG_PACKAGE_luci-app-cpu-status \
+          CONFIG_PACKAGE_igmpproxy \
+          CONFIG_PACKAGE_udpxy \
+          CONFIG_PACKAGE_luci-app-udpxy \
+          CONFIG_PACKAGE_luci-i18n-udpxy-zh-cn \
+          CONFIG_PACKAGE_libopenssl-afalg \
+          CONFIG_PACKAGE_libopenssl-devcrypto \
+          CONFIG_KERNEL_AIO; do
+          grep -q "^$s=y$" .config || { echo "ERROR: $s dropped by defconfig"; exit 1; }
         done
-        # 断言：IPTV 防火墙规则靠 files/ overlay 首启注入，文件必须在（防止 diy 脚本静默没生成）
-        [ -f files/etc/uci-defaults/92-n60pro-iptv ] || { echo "ERROR: 92-n60pro-iptv missing"; exit 1; }
+        grep -q '^CONFIG_MTK_MT_WIFI=m$' .config || { echo 'ERROR: CONFIG_MTK_MT_WIFI must remain m'; exit 1; }
+        if grep -q '^CONFIG_PACKAGE_luci-app-attendedsysupgrade=y$' .config; then
+          echo 'ERROR: attendedsysupgrade unexpectedly enabled'; exit 1
+        fi
+        if ! grep -q '^CONFIG_PACKAGE_curl=y$' .config && ! grep -q '^CONFIG_PACKAGE_wget-ssl=y$' .config; then
+          echo 'ERROR: AGH updater requires curl or wget-ssl'; exit 1
+        fi
+        for f in files/etc/uci-defaults/99-n60pro-ipv6 files/etc/uci-defaults/92-n60pro-iptv; do
+          [ -s "$f" ] || { echo "ERROR: $f missing or empty"; exit 1; }
+          sh -n "$f" || exit 1
+        done
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
 
-      # 决定是否开启 SSH 会话
     - name: Setup tmate session for SSH
-      uses: mxschmitt/action-tmate@v3
+      uses: mxschmitt/action-tmate@35b54afac29c97fb54faba5b513f8fbd1882f113 # v3.24
       if: github.event_name == 'workflow_dispatch' && github.event.inputs.ssh == 'true'
+      with:
+        limit-access-to-actor: true
 
     - name: Compile the firmware
       id: compile
@@ -130,72 +176,70 @@ jobs:
         cd openwrt
         echo -e "$(nproc) thread compile"
         make -j$(nproc) || make -j1 || make -j1 V=s
-        echo "status=success" >> $GITHUB_OUTPUT
+        echo "status=success" >> "$GITHUB_OUTPUT"
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' | sort -u > DEVICE_NAME
-        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(head -n1 DEVICE_NAME)" >> $GITHUB_ENV
-        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(head -n1 DEVICE_NAME)" >> "$GITHUB_ENV"
+        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
     - name: Check space usage
       if: (!cancelled())
       run: df -hT
 
     - name: Upload bin directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
       with:
         name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: openwrt/bin
+        if-no-files-found: error
 
     - name: Organize files
       id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
       run: |
-        cd openwrt/bin/targets/*/*
+        firmware_dir="openwrt/bin/targets/mediatek/filogic"
+        image="$firmware_dir/immortalwrt-mediatek-filogic-netcore_n60-pro-squashfs-sysupgrade.itb"
+        [ -s "$image" ] || { echo "ERROR: expected N60 Pro sysupgrade missing: $image"; exit 1; }
+        for f in config.buildinfo feeds.buildinfo version.buildinfo profiles.json sha256sums immortalwrt-mediatek-filogic.manifest; do
+          [ -s "$firmware_dir/$f" ] || { echo "ERROR: build metadata missing: $f"; exit 1; }
+        done
+        cd "$firmware_dir"
         rm -rf packages
-        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "status=success" >> $GITHUB_OUTPUT
+        echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
+        echo "status=success" >> "$GITHUB_OUTPUT"
 
     - name: Upload firmware directory
-      uses: actions/upload-artifact@main
-      if: steps.organize.outputs.status == 'success' && !cancelled()
+      id: upload_firmware
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: steps.organize.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
       with:
         name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
+        if-no-files-found: error
 
     - name: Generate release tag
       id: tag
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: steps.upload_firmware.outcome == 'success' && env.UPLOAD_RELEASE == 'true'
+      env:
+        WRAPPER_SHA: ${{ steps.source.outputs.wrapper_sha }}
+        SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
       run: |
-        echo "release_tag=$(date +"%Y.%m.%d-%H%M")-${{ env.FIRMWARE_TAG }}" >> $GITHUB_OUTPUT
-        touch release.txt
-        echo "status=success" >> $GITHUB_OUTPUT
+        echo "release_tag=$(date +"%Y.%m.%d-%H%M")-${{ env.FIRMWARE_TAG }}" >> "$GITHUB_OUTPUT"
+        {
+          printf 'Wrapper commit: %s\n' "$WRAPPER_SHA"
+          printf 'Upstream commit: %s\n\n' "$SOURCE_SHA"
+          printf 'Feeds:\n'
+          cat "$FIRMWARE/feeds.buildinfo"
+        } > release.txt
+        echo "status=success" >> "$GITHUB_OUTPUT"
 
     - name: Upload firmware to release
-      uses: softprops/action-gh-release@master
-      if: steps.tag.outputs.status == 'success' && !cancelled()
+      uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      if: steps.tag.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
         tag_name: ${{ steps.tag.outputs.release_tag }}
         body_path: release.txt
         files: ${{ env.FIRMWARE }}/*
-
-    - name: Delete workflow runs
-      uses: Mattraks/delete-workflow-runs@main
-      with:
-        retain_days: 0
-        keep_minimum_runs: 2
-
-    - name: Remove old Releases (own FIRMWARE_TAG only, keep latest 6)
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        # 原 dev-drprasad/delete-older-releases 按全仓库最新 6 个计数，多管线并存时会
-        # 误删其它管线的正式版（2026-11-07 实测把全部 6.6 release 连 tag 清掉）。
-        # 改为只删本管线 FIRMWARE_TAG 匹配的旧版，保留最新 6 个。
-        gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-          --jq '.[].tagName' | grep -F -- "${{ env.FIRMWARE_TAG }}" | tail -n +7 > /tmp/old_tags || true
-        while read -r t; do
-          [ -n "$t" ] && gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
-        done < /tmp/old_tags
+        fail_on_unmatched_files: true

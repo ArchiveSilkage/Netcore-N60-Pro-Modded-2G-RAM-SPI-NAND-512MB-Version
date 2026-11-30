@@ -38,7 +38,7 @@ jobs:
       uses: actions/cache@v3
       with:
         path: .commitHash
-        key: commitHash_${{ steps.getHash.outputs.commitHash }}
+        key: n60pro-immortalwrt-commitHash_${{ steps.getHash.outputs.commitHash }}
 
     - name: Save New Commit Hash
       if: steps.cacheHash.outputs.cache-hit != 'true'
@@ -50,7 +50,7 @@ jobs:
       uses: peter-evans/repository-dispatch@v2
       with:
         token: ${{ github.token }}
-        event-type: Source Code Update
+        event-type: n60pro-immortalwrt-source-update
 
     - name: Delete workflow runs
       uses: Mattraks/delete-workflow-runs@v2

@@ -14,6 +14,7 @@ name: dailook-hanwckf-builder
 
 on:
   repository_dispatch:
+    types: [n60pro-dailook-hanwckf-source-update]
   workflow_dispatch:
 
 env:

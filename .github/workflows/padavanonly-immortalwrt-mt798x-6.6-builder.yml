@@ -14,6 +14,7 @@ name: padavanonly-immortalwrt-mt798x-6.6-builder
 
 on:
   repository_dispatch:
+    types: [n60pro-padavanonly-6.6-source-update]
   workflow_dispatch:
     inputs:
       ssh:

@@ -22,6 +22,9 @@ id_*
 .git-credentials
 authorized_keys
 known_hosts
+key-build*
+AdGuardHome.yaml
+AdGuardHome.yaml.*
 .env
 .env.*
 

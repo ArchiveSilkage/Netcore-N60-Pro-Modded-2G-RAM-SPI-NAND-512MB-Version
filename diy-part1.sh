@@ -13,10 +13,11 @@
 # Uncomment a feed source
 #sed -i 's/^#\(.*helloworld\)/\1/' feeds.conf.default
 
-# Add a feed source
-echo 'src-git helloworld https://github.com/fw876/helloworld' >>feeds.conf.default
+# Add a feed source if it is not already enabled
+if ! grep -Eq '^[[:space:]]*src-git[[:space:]]+helloworld[[:space:]]' feeds.conf.default; then
+	echo 'src-git helloworld https://github.com/fw876/helloworld' >> feeds.conf.default
+fi
 #echo 'src-git passwall https://github.com/xiaorouji/openwrt-passwall' >>feeds.conf.default
 
 # Add ADGuardHome source
-git clone https://github.com/rufengsuixing/luci-app-adguardhome package/luci-app-adguardhome
-chmod -R 755 ./package/luci-app-adguardhome/*
+git clone https://github.com/rufengsuixing/luci-app-adguardhome package/luci-app-adguardhome || exit 1
