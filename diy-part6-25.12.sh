@@ -9,6 +9,20 @@ set -e
 #
 
 DTS=target/linux/mediatek/dts/mt7986a-netcore-n60-pro.dts
+WRAPPER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PATCH_DIR="$WRAPPER_DIR/patches/chasey-25.12"
+
+git apply --check "$PATCH_DIR/001-package-metadata-drop-self-rank.patch"
+git apply "$PATCH_DIR/001-package-metadata-drop-self-rank.patch"
+git -C feeds/nikki apply --check "$PATCH_DIR/002-nikki-mihomo-alpha-drop-reverse-conflict.patch"
+git -C feeds/nikki apply "$PATCH_DIR/002-nikki-mihomo-alpha-drop-reverse-conflict.patch"
+
+WEECHAT_MAKEFILE=feeds/packages/net/weechat/Makefile
+grep -q '^  CONFLICTS:=weechat-full$' "$WEECHAT_MAKEFILE" \
+	|| { echo 'ERROR: weechat minimal variant must conflict with full'; exit 1; }
+if grep -q '^  CONFLICTS:=weechat-minimal$' "$WEECHAT_MAKEFILE"; then
+	echo 'ERROR: weechat full variant must not declare reverse conflict'; exit 1
+fi
 
 # 硬改 DTS 适配：
 # 1) 内存 512MB -> 2GB
@@ -28,7 +42,7 @@ git clone --depth 1 https://github.com/gSpotx2f/luci-app-cpu-status package/luci
 	|| { echo 'ERROR: clone luci-app-cpu-status failed'; exit 1; }
 
 # iStore：不走 feed（索引机制在本树静默丢弃 luci-app-store，见 run#5-#7 取证），
-# 直接克隆入树；GNU tar 也从同一 25.12 packages 分支直接入树，避免 feed 索引问题。
+# 直接克隆入树；GNU tar 仅使用 packages feed，消除同名路径覆盖。
 git clone --depth 1 https://github.com/istoreos/istore /tmp/istore-src \
 	|| { echo 'ERROR: clone istore failed'; exit 1; }
 for d in luci-app-store luci-lib-taskd luci-lib-xterm taskd; do
@@ -40,15 +54,10 @@ for d in luci-app-store luci-lib-taskd luci-lib-xterm taskd; do
 		echo "ERROR: istore component $d not found"; exit 1
 	fi
 done
-sed -i 's/ +tar//' package/luci-app-store/Makefile
-if grep -q ' +tar' package/luci-app-store/Makefile; then
-	echo 'ERROR: iStore tar dependency removal failed'; exit 1
-fi
-git clone --depth 1 --filter=blob:none --sparse --branch openwrt-25.12 https://github.com/immortalwrt/packages /tmp/pkgs-src \
-	|| { echo 'ERROR: clone packages feed failed'; exit 1; }
-git -C /tmp/pkgs-src sparse-checkout set utils/tar
-cp -r /tmp/pkgs-src/utils/tar package/tar
-[ -f package/tar/Makefile ] || { echo 'ERROR: GNU tar package was not copied'; exit 1; }
+grep -q ' +tar' package/luci-app-store/Makefile \
+	|| { echo 'ERROR: iStore GNU tar dependency missing'; exit 1; }
+[ -f package/feeds/packages/tar/Makefile ] || { echo 'ERROR: GNU tar feed provider missing'; exit 1; }
+[ ! -e package/tar ] || { echo 'ERROR: unexpected local GNU tar provider'; exit 1; }
 
 # SanDisk CZ80 (0781:5580) 诊断结论（2026-11-07）：设备以 BOT(usb-storage) 正常绑定并挂载，
 # 无 UAS 兼容问题，无需烘焙 usb-storage.quirks；旧固件"不识别"系缺 kmod-fs-exfat（config 已补）。

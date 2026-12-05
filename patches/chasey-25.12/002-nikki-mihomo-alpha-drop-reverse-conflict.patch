@@ -1,0 +1,17 @@
+Subject: [PATCH] nikki: drop reverse mihomo variant conflict
+
+Keep the default meta variant's conflict with alpha while removing the
+reverse Kconfig dependency.
+Based-On: https://github.com/openwrt/openwrt/commit/6d5c71f7485da47e5c2a0318dafd47ba50311dd4
+---
+diff --git a/mihomo-alpha/Makefile b/mihomo-alpha/Makefile
+--- a/mihomo-alpha/Makefile
++++ b/mihomo-alpha/Makefile
+@@ -38,7 +38,6 @@ define Package/mihomo-alpha
+   DEPENDS:=$(GO_ARCH_DEPENDS) +ca-bundle +ip-full +kmod-inet-diag +kmod-tun
+   PROVIDES:=mihomo
+-  CONFLICTS:=mihomo-meta
+   VARIANT:=alpha
+   ALTERNATIVES:=\
+     300:/usr/bin/mihomo:/usr/libexec/mihomo
+ endef
