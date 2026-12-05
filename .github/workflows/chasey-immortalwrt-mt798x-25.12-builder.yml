@@ -110,19 +110,26 @@ jobs:
         mv "$CONFIG_FILE" openwrt/.config
         chmod +x "$DIY_P2_SH"
         cd openwrt
-        "$GITHUB_WORKSPACE/$DIY_P2_SH"
+        OPENWRT_DIR="$PWD" "$GITHUB_WORKSPACE/$DIY_P2_SH"
 
     - name: Download package
       id: package
       run: |
         cd openwrt
-        make defconfig
         check_status=0
-        target_count="$(grep -c '^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_.*=y$' .config || true)"
-        if [ "$target_count" -ne 1 ]; then
-          echo "ERROR: expected one filogic device, got $target_count"
+        tar_status=0
+        if ! make defconfig; then
+          echo 'ERROR: make defconfig failed'
           check_status=1
         fi
+        target_count="$(grep -c '^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_.*=y$' .config || true)"
+        case "$target_count" in
+          1) ;;
+          *)
+            echo "ERROR: expected one filogic device, got ${target_count:-unavailable}"
+            check_status=1
+            ;;
+        esac
         for s in \
           CONFIG_TARGET_mediatek \
           CONFIG_TARGET_mediatek_filogic \
@@ -155,6 +162,7 @@ jobs:
           CONFIG_PACKAGE_luci-app-nikki \
           CONFIG_PACKAGE_nikki \
           CONFIG_PACKAGE_mihomo-meta \
+          CONFIG_PACKAGE_miniupnpd-nftables \
           CONFIG_PACKAGE_igmpproxy \
           CONFIG_PACKAGE_udpxy \
           CONFIG_PACKAGE_luci-app-udpxy \
@@ -167,22 +175,45 @@ jobs:
             check_status=1
           fi
         done
+        for s in CONFIG_PACKAGE_mihomo-alpha CONFIG_PACKAGE_mihomo; do
+          if grep -q "^$s=y$" .config; then
+            echo "ERROR: $s unexpectedly enabled with default mihomo-meta"
+            check_status=1
+          fi
+        done
+        if ! grep -q '^CONFIG_PACKAGE_tar=y$' .config; then
+          tar_status=1
+        fi
         if [ ! -s tmp/.packageinfo ]; then
           echo 'ERROR: package metadata is missing or empty'
           check_status=1
+          tar_status=1
         else
-          tar_source_count="$(awk '/^Source-Makefile: .*\/tar\/Makefile$/ { count++ } END { print count + 0 }' tmp/.packageinfo)"
+          read -r tar_count tar_source_count expected_tar_count <<< "$(awk '
+            /^Source-Makefile: / {
+              source=$2
+              if (source ~ /\/tar\/Makefile$/) tar_sources++
+            }
+            /^Package: tar$/ {
+              tar_count++
+              if (source == "package/feeds/packages/tar/Makefile") expected_tar++
+            }
+            END { print tar_count + 0, tar_sources + 0, expected_tar + 0 }
+          ' tmp/.packageinfo)"
+          if [ "$tar_count" -ne 1 ]; then
+            echo "ERROR: expected one Package: tar record, got $tar_count"
+            check_status=1
+            tar_status=1
+          fi
           if [ "$tar_source_count" -ne 1 ]; then
             echo "ERROR: expected one GNU tar source, got $tar_source_count"
             check_status=1
+            tar_status=1
           fi
-          if ! grep -q '^Package: tar$' tmp/.packageinfo; then
-            echo 'ERROR: Package: tar missing from package metadata'
+          if [ "$expected_tar_count" -ne 1 ]; then
+            echo "ERROR: Package: tar must come from the packages feed provider"
             check_status=1
-          fi
-          if ! grep -q '^Source-Makefile: package/feeds/packages/tar/Makefile$' tmp/.packageinfo; then
-            echo 'ERROR: GNU tar must use the packages feed provider'
-            check_status=1
+            tar_status=1
           fi
         fi
         if ! grep -q '^CONFIG_MTK_MT_WIFI=m$' .config; then
@@ -209,13 +240,29 @@ jobs:
           fi
         done
         if [ "$check_status" -ne 0 ]; then
-          if ! grep -q '^CONFIG_PACKAGE_tar=y$' .config; then
+          if [ "$tar_status" -ne 0 ]; then
             echo '--- tar .config state ---'
             grep -E '^(CONFIG_PACKAGE_(tar|libacl|libattr|xz|xz-utils|bzip2|libbz2|libzstd|zstd)=|# CONFIG_PACKAGE_(tar|libacl|libattr|xz|xz-utils|bzip2|libbz2|libzstd|zstd) is not set|CONFIG_PACKAGE_TAR_|# CONFIG_PACKAGE_TAR_)' .config || true
             echo '--- tar Kconfig stanza ---'
-            awk '/^[ \t]*(menuconfig|config) PACKAGE_tar$/ { in_tar=1 } in_tar && /^[ \t]*(menuconfig|config) / && $2 != "PACKAGE_tar" { exit } in_tar { print }' tmp/.config-package.in || true
+            awk '
+              /^[ \t]*(menuconfig|config) PACKAGE_tar$/ {
+                in_tar=1
+                match($0, /^[ \t]*/)
+                indent=substr($0, 1, RLENGTH)
+                print
+                next
+              }
+              in_tar && $0 ~ "^" indent "(menuconfig|config) " { exit }
+              in_tar { print }
+            ' tmp/.config-package.in || true
             echo '--- tar package metadata ---'
-            grep -n -B 2 -A 20 '^Package: tar$' tmp/.packageinfo || true
+            awk '
+              /^Package: tar$/ { in_tar=1 }
+              in_tar { print }
+              in_tar && /^Config:/ { in_config=1 }
+              in_config && /^@@$/ { exit }
+              in_tar && /^Source-Makefile: / { exit }
+            ' tmp/.packageinfo || true
             echo '--- tar providers ---'
             for p in package/tar package/feeds/packages/tar; do
               if [ -e "$p" ] || [ -L "$p" ]; then
@@ -225,14 +272,23 @@ jobs:
             done
             echo '--- feed revisions ---'
             for feed in packages luci nikki helloworld; do
-              echo "$feed: $(git -C "feeds/$feed" rev-parse HEAD 2>/dev/null || true)"
+              revision="$(git -C "feeds/$feed" rev-parse HEAD 2>/dev/null || true)"
+              echo "$feed: ${revision:-UNAVAILABLE}"
             done
+            dump_found=0
             for f in logs/feeds/packages/utils/tar/dump.txt logs/package/tar/dump.txt logs/package/feeds/packages/tar/dump.txt; do
               if [ -f "$f" ]; then
+                dump_found=1
                 echo "--- $f ---"
                 sed -n '1,160p' "$f"
+                if [ "$(wc -l < "$f")" -gt 160 ]; then
+                  echo "NOTE: $f truncated after 160 lines"
+                fi
               fi
             done
+            if [ "$dump_found" -eq 0 ]; then
+              echo 'MISSING: no tar DUMP logs found'
+            fi
           fi
           exit 1
         fi

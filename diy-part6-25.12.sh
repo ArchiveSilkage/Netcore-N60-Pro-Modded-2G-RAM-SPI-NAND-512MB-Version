@@ -8,14 +8,29 @@ set -e
 # 适用于磊科 N60 Pro 硬改机：2GB RAM + 512MB SPI NAND（W25N04KV，WildEdition U-Boot）
 #
 
+OPENWRT_DIR="${OPENWRT_DIR:-$PWD}"
+[ -f "$OPENWRT_DIR/Makefile" ] && [ -f "$OPENWRT_DIR/scripts/package-metadata.pl" ] \
+	|| { echo "ERROR: invalid OpenWrt source directory: $OPENWRT_DIR"; exit 1; }
+cd -- "$OPENWRT_DIR"
+
 DTS=target/linux/mediatek/dts/mt7986a-netcore-n60-pro.dts
 WRAPPER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PATCH_DIR="$WRAPPER_DIR/patches/chasey-25.12"
 
-git apply --check "$PATCH_DIR/001-package-metadata-drop-self-rank.patch"
-git apply "$PATCH_DIR/001-package-metadata-drop-self-rank.patch"
-git -C feeds/nikki apply --check "$PATCH_DIR/002-nikki-mihomo-alpha-drop-reverse-conflict.patch"
-git -C feeds/nikki apply "$PATCH_DIR/002-nikki-mihomo-alpha-drop-reverse-conflict.patch"
+if git apply --check "$PATCH_DIR/001-package-metadata-drop-self-rank.patch"; then
+	git apply "$PATCH_DIR/001-package-metadata-drop-self-rank.patch"
+elif git apply --reverse --check "$PATCH_DIR/001-package-metadata-drop-self-rank.patch"; then
+	echo 'INFO: package metadata fix already applied'
+else
+	echo 'ERROR: package metadata patch failed or has conflicts'; exit 1
+fi
+if git -C feeds/nikki apply --check "$PATCH_DIR/002-nikki-mihomo-alpha-drop-reverse-conflict.patch"; then
+	git -C feeds/nikki apply "$PATCH_DIR/002-nikki-mihomo-alpha-drop-reverse-conflict.patch"
+elif git -C feeds/nikki apply --reverse --check "$PATCH_DIR/002-nikki-mihomo-alpha-drop-reverse-conflict.patch"; then
+	echo 'INFO: Nikki conflict fix already applied'
+else
+	echo 'ERROR: Nikki conflict patch failed or has conflicts'; exit 1
+fi
 
 WEECHAT_MAKEFILE=feeds/packages/net/weechat/Makefile
 grep -q '^  CONFLICTS:=weechat-full$' "$WEECHAT_MAKEFILE" \
@@ -38,18 +53,25 @@ grep -q 'reg = <0x0580000 0x1fa80000>;' $DTS || { echo 'ERROR: ubi hardmod patch
 
 # luci-app-cpu-status：chasey 树与全部 feeds 均无此包（唯一上游 gSpotx2f，支持 25.12），
 # 克隆进树；不放入共享的 diy-part1.sh，避免与 6.6 管线的 padavanonly 内置版重名冲突
-git clone --depth 1 https://github.com/gSpotx2f/luci-app-cpu-status package/luci-app-cpu-status \
-	|| { echo 'ERROR: clone luci-app-cpu-status failed'; exit 1; }
+if [ -e package/luci-app-cpu-status ]; then
+	[ -f package/luci-app-cpu-status/Makefile ] || { echo 'ERROR: invalid luci-app-cpu-status directory'; exit 1; }
+	echo 'INFO: luci-app-cpu-status already present'
+else
+	git clone --depth 1 https://github.com/gSpotx2f/luci-app-cpu-status package/luci-app-cpu-status \
+		|| { echo 'ERROR: clone luci-app-cpu-status failed'; exit 1; }
+fi
 
 # iStore：不走 feed（索引机制在本树静默丢弃 luci-app-store，见 run#5-#7 取证），
 # 直接克隆入树；GNU tar 仅使用 packages feed，消除同名路径覆盖。
-git clone --depth 1 https://github.com/istoreos/istore /tmp/istore-src \
+ISTORE_TMP="$(mktemp -d)"
+trap 'rm -rf -- "$ISTORE_TMP"' EXIT
+git clone --depth 1 https://github.com/istoreos/istore "$ISTORE_TMP" \
 	|| { echo 'ERROR: clone istore failed'; exit 1; }
 for d in luci-app-store luci-lib-taskd luci-lib-xterm taskd; do
-	if [ -d /tmp/istore-src/luci/$d ]; then
-		cp -r /tmp/istore-src/luci/$d package/
-	elif [ -d /tmp/istore-src/$d ]; then
-		cp -r /tmp/istore-src/$d package/
+	if [ -d "$ISTORE_TMP/luci/$d" ]; then
+		cp -r "$ISTORE_TMP/luci/$d" package/
+	elif [ -d "$ISTORE_TMP/$d" ]; then
+		cp -r "$ISTORE_TMP/$d" package/
 	else
 		echo "ERROR: istore component $d not found"; exit 1
 	fi
