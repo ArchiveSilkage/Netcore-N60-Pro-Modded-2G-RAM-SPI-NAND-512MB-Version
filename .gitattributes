@@ -1,0 +1,4 @@
+diy-part1.sh text eol=lf
+diy-part6-25.12.sh text eol=lf
+chasey-immortalwrt-mt798x-25.12.config text eol=lf
+patches/** text eol=lf
